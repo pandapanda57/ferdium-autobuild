@@ -15,9 +15,10 @@ name: Electron auto-build
 # Run manually with "rebuild_test" to force a fresh TEST build even if one exists for that major.
 #   - Ferdium's Electron major near/at end of support    -> issue in this repo
 # Every build also forces patch/minor security updates of 25 shipped npm packages (2026-11-02 audit),
-# plus (r2) tar 7, minimatch 3/9, decode-uri-component 0.2, tmp 0.2, and three Ferdium hardening patches:
-# tar 7 import, recipe unpacking without preservePaths, and a local-server token check that runs
-# before body parsing and routing.
+# plus (r2) tar 7, minimatch 3/9, decode-uri-component 0.2, tmp 0.2, and Ferdium patches:
+# tar 7 import, recipe unpacking without preservePaths, a local-server token check that runs
+# before body parsing and routing, and (r4) a Password Lock inactivity timer fix
+# (.github/patches/inactivity-lock: no random locks while in use, never later than the setting).
 #   - Normal build fails -> issue; that exact build is not retried while the issue is open.
 #   - Bump NPM_FIX_REV after changing the override list, to rebuild with the new list.
 # Third-party actions are pinned to commit SHAs; the repository only allows these actions
@@ -47,8 +48,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Build revision: bump to rebuild the current Electron patch (r3 = in-app updates from this repo)
-  NPM_FIX_REV: '3'
+  # Build revision: bump to rebuild the current Electron patch (r3 = in-app updates from this repo,
+  # r4 = Password Lock inactivity timer fix)
+  NPM_FIX_REV: '4'
   # Electron major for normal builds (user switched to 45 on 2026-11-02 after trialling Chrome 156)
   ELECTRON_LINE: '45'
 
@@ -411,6 +413,15 @@ jobs:
           sed -i "s#'Adonis/Middleware/BodyParser',#'Adonis/Middleware/BodyParser',\n  'App/Middleware/Probe',#" $T/start/kernel.js
           grep -q "App/Middleware/Probe" $T/start/kernel.js
           ADONIS_DEPS="$GITHUB_WORKSPACE" node "$PATCHES/adonis-test/run.js" $T
+          # 4) Password Lock inactivity timer (upstream issue 2576, random locks while in use): one
+          #    timer per period without focus, counted from the first blur; no lock while the window
+          #    has focus; a 30 s check catches a lost blur event. Fails if upstream changed this code.
+          #    The test runs the real patched and original code on a simulated clock.
+          SS=src/stores/SettingsStore.ts
+          cp "$SS" .ci-SettingsStore.orig.ts
+          node "$PATCHES/inactivity-lock/apply.js" "$SS"
+          node "$PATCHES/inactivity-lock/test.js" "$SS" .ci-SettingsStore.orig.ts
+          rm -f .ci-SettingsStore.orig.ts
           rm -rf $T .fork-patches
         shell: bash
       - name: Type-check against Electron ${{ matrix.electron }} (compat builds only, informational)
@@ -500,7 +511,7 @@ jobs:
           APPV="${{ matrix.appversion }}"; BUILD_N=$(( ${APPV##*.} % 1000 ))
           TITLE="$TITLE (app $APPV)"
           NOTE="$NOTE App version $APPV = official Ferdium ${FERDIUM#v}, build $BUILD_N here; Ferdium's in-app updater (Settings > Enable updates) installs builds from this repository."
-          printf '%s\n\nAlso forces security updates of shipped npm packages (override list r%s in the workflow, including tar 7; new releases must be 7 days old) and applies three hardening patches: tar 7 import, recipe unpacking without preservePaths, and a local-server token check that rejects requests before body parsing. Ferdium'"'"'s lint and tests passed on the unpatched source; the patched local server passed a real AdonisJS test (no request without the token reaches the body parser).\n\nStill open (not fixable without a newer AdonisJS): bodyparser 2.3.0, lucid 6.3.0, knex 0.21.21 and path-to-regexp 2.4.0 advisories, now reachable only with the local token; decode-uri-component CVE-2026-118664 (build tooling, no CommonJS fix); minimatch moderate advisory (fixed only in 11.x).\n\nInstall: download Ferdium-Setup-x64.exe (identical to Ferdium-win-AutoSetup-*-x64.exe) and run it. Newest build, always: https://github.com/%s/releases/latest/download/Ferdium-Setup-x64.exe The build is unsigned, so at the SmartScreen warning click More info, then Run anyway.\n\nBuilt from https://github.com/ferdium/ferdium-app/tree/%s; only the Electron version, those npm package versions and the patches listed in the workflow changed.\n' "$NOTE" "$NPM_FIX_REV" "${{ github.repository }}" "$FERDIUM" > notes.md
+          printf '%s\n\nAlso forces security updates of shipped npm packages (override list r%s in the workflow, including tar 7; new releases must be 7 days old) and applies four patches: tar 7 import, recipe unpacking without preservePaths, a local-server token check that rejects requests before body parsing, and a Password Lock inactivity timer fix (Ferdium issue 2576: no more random locks while Ferdium is in use; the lock still comes no later than the "Lock after inactivity" setting, and also when a window blur event is lost). Ferdium'"'"'s lint and tests passed on the unpatched source; the patched local server passed a real AdonisJS test (no request without the token reaches the body parser), and the patched timer passed a simulated-clock test against the original code.\n\nStill open (not fixable without a newer AdonisJS): bodyparser 2.3.0, lucid 6.3.0, knex 0.21.21 and path-to-regexp 2.4.0 advisories, now reachable only with the local token; decode-uri-component CVE-2026-118664 (build tooling, no CommonJS fix); minimatch moderate advisory (fixed only in 11.x).\n\nInstall: download Ferdium-Setup-x64.exe (identical to Ferdium-win-AutoSetup-*-x64.exe) and run it. Newest build, always: https://github.com/%s/releases/latest/download/Ferdium-Setup-x64.exe The build is unsigned, so at the SmartScreen warning click More info, then Run anyway.\n\nBuilt from https://github.com/ferdium/ferdium-app/tree/%s; only the Electron version, those npm package versions and the patches listed in the workflow changed.\n' "$NOTE" "$NPM_FIX_REV" "${{ github.repository }}" "$FERDIUM" > notes.md
           # Fixed-name copy so .../releases/latest/download/Ferdium-Setup-x64.exe never breaks
           # when Ferdium's version changes.
           cp out/Ferdium-win-AutoSetup-*-x64.exe out/Ferdium-Setup-x64.exe

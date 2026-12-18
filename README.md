@@ -12,7 +12,8 @@ What each build changes compared with official Ferdium:
   - clipboard handler for the Electron 44+ clipboard API
   - recipe unpacking without `preservePaths`
   - a token check on Ferdium's built-in local server that rejects requests before body parsing
+  - a fix for the Password Lock inactivity timer ([ferdium-app issue 2576](https://github.com/ferdium/ferdium-app/issues/2576): random locks while Ferdium is in use). The lock still comes no later than the "Lock after inactivity" setting.
 
-Every build runs Ferdium's lint and tests, a real-framework test of the local-server token check, and a check that no known-vulnerable package version remains, before anything is published.
+Every build runs Ferdium's lint and tests, a real-framework test of the local-server token check, a simulated-clock test of the lock timer against the original code, and a check that no known-vulnerable package version remains, before anything is published.
 
 Builds are **unsigned**. Install them only if you understand what that means.
