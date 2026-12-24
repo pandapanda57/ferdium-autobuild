@@ -23,6 +23,12 @@ name: Electron auto-build
 # camera, microphone, clipboard contents or screen (.github/patches/service-permissions), the link
 # check also for the right-click menu (.github/patches/link-check), tar 8 for Ferdium's own code.
 # The finished program is checked: Electron version, fuses, and that it starts and stays open.
+# (r6) every service page runs in Chromium's sandbox (.github/patches/service-sandbox). The finished
+# program is started with an empty profile and tested; all packaged service scripts are loaded.
+# The official Ferdium version is fixed in FERDIUM_BASE: the patches match its exact code. A newer
+# official version opens an issue; builds go on with FERDIUM_BASE and new Electron versions.
+# TEST versions: a push to a branch "test/..." builds that branch and publishes a pre-release with a
+# zip that runs beside the normal Ferdium with its own profile. Ferdium's updater ignores it.
 # Jobs and rights (r5): "build" runs third-party code (npm packages) and has no token that can
 # write. "publish" has that token, runs no third-party code, and only publishes the files that
 # "build" handed over.
@@ -33,6 +39,8 @@ name: Electron auto-build
 # Installing is always manual: these builds are unsigned.
 
 on:
+  push:
+    branches: ['test/**'] # TEST versions, see above
   schedule:
     - cron: '23 */6 * * *' # every 6 hours
   workflow_dispatch:
@@ -55,10 +63,15 @@ concurrency:
 
 env:
   # Build revision: bump to rebuild the current Electron patch (r3 = in-app updates from this repo,
-  # r4 = Password Lock inactivity timer fix, r5 = fuses, permission questions, link check, tar 8)
-  NPM_FIX_REV: '5'
+  # r4 = Password Lock inactivity timer fix, r5 = fuses, permission questions, link check, tar 8,
+  # r6 = service sandbox)
+  NPM_FIX_REV: '6'
   # Electron major for normal builds (user switched to 45 on 2026-11-02 after trialling Chrome 156)
   ELECTRON_LINE: '45'
+  # Official Ferdium version that the patches were written for. Change it only together with them.
+  FERDIUM_BASE: 'v7.2.3'
+  # 'true' for a TEST version from a "test/..." branch
+  IS_TEST: ${{ startsWith(github.ref_name, 'test/') }}
 
 jobs:
   check:
@@ -80,7 +93,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          FERDIUM_TAG=$(gh api repos/ferdium/ferdium-app/releases/latest --jq .tag_name)
+          FERDIUM_TAG="$FERDIUM_BASE"
           SHIPPED=$(gh api "repos/ferdium/ferdium-app/contents/package.json?ref=$FERDIUM_TAG" --jq .content | base64 -d | jq -r .devDependencies.electron)
           npm view electron versions --json > versions.json
           export FERDIUM_TAG SHIPPED
@@ -97,11 +110,12 @@ jobs:
           const targets = [];
           const patch = newest(M);
           if (patch && (M > S || cmp(patch, shipped) > 0)) targets.push({ electron: patch, kind: 'patch' });
-          if (L > M) targets.push({ electron: newest(L), kind: 'test' });
+          const isTest = process.env.IS_TEST === 'true';
+          if (L > M && !isTest) targets.push({ electron: newest(L), kind: 'test' });
           for (const t of targets) {
             t.ferdium = tag;
             t.compat = parse(t.electron)[0] > S;
-            t.tag = `ferdium-${tag}-electron-${t.electron}-npmfix${process.env.NPM_FIX_REV}`;
+            t.tag = `ferdium-${tag}-electron-${t.electron}-npmfix${process.env.NPM_FIX_REV}` + (isTest ? `-test${process.env.GITHUB_RUN_NUMBER}` : '');
           }
           console.log(JSON.stringify({ shipped, S, M, L, targets }));
           EOF
@@ -154,7 +168,8 @@ jobs:
 
       - name: Report new official Ferdium releases
         # Opens one issue (GitHub emails you) when official Ferdium publishes a release that this
-        # repository's Latest build is not based on yet. The build itself follows within 6 hours.
+        # repository's Latest build is not based on yet. The patches must be adapted to it first.
+        if: env.IS_TEST != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -167,10 +182,11 @@ jobs:
             BASE=$(sed -E 's/^ferdium-(v[^-]+)-.*/\1/' <<<"$OURS")
             gh issue create --repo "$REPO" --title "$TITLE" --body "Official Ferdium $OFFICIAL was published on $PUB: https://github.com/ferdium/ferdium-app/releases/tag/$OFFICIAL
 
-          Your current build is based on ${BASE:-an unknown version}. This repository builds the new version automatically within 6 hours, and it then appears in Ferdium's update banner. Close this issue once you have updated."
+          Your current build is based on ${BASE:-an unknown version}. The patches in this repository were written for $FERDIUM_BASE, so the new version is not built automatically. Until the patches are adapted and FERDIUM_BASE is changed in the workflow, builds go on with $FERDIUM_BASE and every new Electron $ELECTRON_LINE version."
           fi
 
       - name: Warn when Ferdium's Electron major is near end of support
+        if: env.IS_TEST != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -189,6 +205,7 @@ jobs:
           fi
 
       - name: Keep the schedule alive
+        if: env.IS_TEST != 'true'
         # GitHub pauses schedules in public repos after 60 days without a commit.
         shell: bash
         run: |
@@ -483,8 +500,11 @@ jobs:
           # 7) tar 8 in a real Electron window: unpacks every service script archive, and hostile
           #    archives cannot write outside their folder.
           pnpm exec electron "$PATCHES/tar-test/main.js" "$GITHUB_WORKSPACE"
+          # 8) Every service page runs in Chromium's sandbox. Last patch: it builds on 5) and 6).
+          node "$PATCHES/service-sandbox/apply.js" .
           # Kept outside the checkout for the checks on the finished program
           cp -r "$PATCHES/build-checks" "$RUNNER_TEMP/build-checks"
+          cp -r "$PATCHES/service-sandbox/e2e" "$RUNNER_TEMP/sandbox-e2e"
           rm -rf $T .fork-patches
         shell: bash
       - name: Type-check against Electron ${{ matrix.electron }} (compat builds only, informational)
@@ -552,6 +572,27 @@ jobs:
           $ays = Get-Content 'out\win-unpacked\resources\app-update.yml' -Raw
           "app-update.yml:`n$ays"
           if ($ays -notmatch '(?m)^owner: ${{ github.repository_owner }}\s*$') { throw 'app-update.yml does not point to this repository' }
+      - name: Check the service script
+        if: env.CHECK_ONLY != 'true'
+        run: node "$RUNNER_TEMP/build-checks/service-bundle.js" build/webview/recipe.js
+        shell: bash
+      # The complete packaged Ferdium with an empty profile and two test services: features, sandbox,
+      # and a service that tries to misuse Ferdium's messages.
+      - name: Test the finished program with sandboxed services
+        if: env.CHECK_ONLY != 'true'
+        timeout-minutes: 4
+        env:
+          ELECTRON_IS_DEV: '0'
+        run: |
+          set -euo pipefail
+          export FERDIUM_APPDATA_DIR="$RUNNER_TEMP\\sandbox-profile"
+          node node_modules/electron/cli.js -r "$RUNNER_TEMP/sandbox-e2e/hook.js" out/win-unpacked/resources/app.asar
+        shell: bash
+      - name: Load every service script in the sandbox
+        if: env.CHECK_ONLY != 'true'
+        timeout-minutes: 4
+        run: node node_modules/electron/cli.js "$RUNNER_TEMP/sandbox-e2e/recipes.js" out/win-unpacked/resources/app.asar recipes/recipes
+        shell: bash
       - name: Check the fuses of the finished program
         if: env.CHECK_ONLY != 'true'
         run: node "$RUNNER_TEMP/build-checks/fuses.js" out/win-unpacked/Ferdium.exe
@@ -561,6 +602,22 @@ jobs:
         timeout-minutes: 5
         run: '& "$env:RUNNER_TEMP\build-checks\startup.ps1" -Exe (Resolve-Path "out\win-unpacked\Ferdium.exe").Path'
         shell: pwsh
+      # Unpack anywhere and start "Start Ferdium TEST.cmd": it uses the folder "TEST profile" beside it
+      - name: Pack the TEST version
+        if: env.IS_TEST == 'true' && env.CHECK_ONLY != 'true'
+        shell: pwsh
+        run: |
+          $dir = "Ferdium TEST ${{ matrix.appversion }}"
+          Copy-Item 'out\win-unpacked' $dir -Recurse
+          $start = @(
+            '@echo off'
+            'rem Starts this TEST version with its own profile. The normal Ferdium is not touched.'
+            'set "FERDIUM_APPDATA_DIR=%~dp0TEST profile"'
+            'start "" "%~dp0Ferdium.exe"'
+          )
+          Set-Content -Path "$dir\Start Ferdium TEST.cmd" -Value $start -Encoding ascii
+          7z a -tzip -mx=5 -bso0 'out\Ferdium-TEST-${{ matrix.appversion }}-x64.zip' $dir
+          if ($LASTEXITCODE -ne 0) { throw "7z failed: $LASTEXITCODE" }
       - name: Hand the files over to the publish job
         if: env.CHECK_ONLY != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -570,6 +627,7 @@ jobs:
             out/Ferdium-win-AutoSetup-${{ matrix.appversion }}-x64.exe
             out/Ferdium-win-AutoSetup-${{ matrix.appversion }}-x64.exe.blockmap
             out/latest.yml
+            out/Ferdium-TEST-${{ matrix.appversion }}-x64.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
@@ -616,7 +674,9 @@ jobs:
           set -euo pipefail
           EXE="Ferdium-win-AutoSetup-$APPV-x64.exe"
           FOUND=$(cd release && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
-          WANTED=$(printf '%s\n' "$EXE" "$EXE.blockmap" latest.yml | LC_ALL=C sort)
+          WANTED=("$EXE" "$EXE.blockmap" latest.yml)
+          if [ "$IS_TEST" = "true" ]; then WANTED+=("Ferdium-TEST-$APPV-x64.zip"); fi
+          WANTED=$(printf '%s\n' "${WANTED[@]}" | LC_ALL=C sort)
           [ "$FOUND" = "$WANTED" ] || { echo "Unexpected files:"; echo "$FOUND"; exit 1; }
           # latest.yml is what Ferdium's updater trusts: right version, right file, right SHA-512
           grep -qx "version: $APPV" release/latest.yml || { echo "latest.yml has the wrong version"; exit 1; }
@@ -626,7 +686,7 @@ jobs:
           [ "$SUMS" = "$SHA" ] || { echo "latest.yml has the wrong SHA-512"; exit 1; }
           URLS=$(grep -E '^ *(- )?url: ' release/latest.yml | sed -E 's/^ *(- )?url: //' | sort -u)
           [ "$URLS" = "$EXE" ] || { echo "latest.yml points to: $URLS"; exit 1; }
-          echo "3 files, app version $APPV, SHA-512 matches latest.yml"
+          echo "Expected files only, app version $APPV, SHA-512 matches latest.yml"
       - name: Publish release
         id: publish
         if: steps.verify.outcome == 'success'
@@ -648,22 +708,31 @@ jobs:
               NOTE="Official Ferdium ${FERDIUM#v} source with Electron updated to $ELECTRON (security and bug-fix patch of the same major version)."
             fi
           fi
+          TARGET="$BRANCH"
+          ZIP=()
+          if [ "$IS_TEST" = "true" ]; then
+            TITLE="TEST r$NPM_FIX_REV - Ferdium ${FERDIUM#v} + Electron $ELECTRON"
+            FLAGS="--prerelease"
+            TARGET="$GITHUB_SHA"
+            ZIP=("release/Ferdium-TEST-$APPV-x64.zip")
+            NOTE="TEST version of build revision r$NPM_FIX_REV from the branch $GITHUB_REF_NAME. Ferdium's updater does not offer it. To try it beside your normal Ferdium: unpack Ferdium-TEST-$APPV-x64.zip into its own folder and start 'Start Ferdium TEST.cmd'. It uses its own empty profile in that folder; your normal Ferdium stays as it is. $NOTE"
+          fi
           BUILD_N=$(( ${APPV##*.} % 1000 ))
           TITLE="$TITLE (app $APPV)"
           NOTE="$NOTE App version $APPV = official Ferdium ${FERDIUM#v}, build $BUILD_N here; Ferdium's in-app updater (Settings > Enable updates) installs builds from this repository."
-          printf '%s\n\nAlso forces security updates of shipped npm packages (override list r%s in the workflow; new releases must be 7 days old) and applies these patches: tar 8 for unpacking service scripts, without preservePaths; a local-server token check that rejects requests before body parsing; a Password Lock inactivity timer fix (Ferdium issue 2576: no more random locks while Ferdium is in use; the lock still comes no later than the "Lock after inactivity" setting, and also when a window blur event is lost); a question before a service may use the camera, microphone, clipboard contents or screen; and the normal link check also for the right-click menu.\n\nElectron fuses: RunAsNode, NODE_OPTIONS and the inspect arguments are off, and cookie encryption is on. ONE-WAY STEP since r5: Ferdium encrypts its cookies from now on, so going back to r4 or older means signing in to your services again. Back up your Ferdium profile before you update from r4 or older.\n\nPermission answers are kept in config/service-permissions.json in the Ferdium profile folder. To be asked again, quit Ferdium and delete that file.\n\nFerdium'"'"'s lint and tests passed on the unpatched source; the patched local server passed a real AdonisJS test (no request without the token reaches the body parser), the patched timer passed a simulated-clock test against the original code, the permission question and the link check passed their tests, tar 8 unpacked every service archive in a real Electron window and contained hostile archives, and the finished program has the right fuses, starts and stays open.\n\nStill open (not fixable without a newer AdonisJS): bodyparser 2.3.0, lucid 6.3.0, knex 0.21.21 and path-to-regexp 2.4.0 advisories, now reachable only with the local token; decode-uri-component CVE-2026-118664 (build tooling, no CommonJS fix); minimatch moderate advisory (fixed only in 11.x); react-router advisories fixed only in 7.x; tar 7 advisories in the copy that only install tools use (fixed only in 8.x). Service pages still run without the Chromium sandbox, as in official Ferdium.\n\nInstall: download Ferdium-Setup-x64.exe (identical to Ferdium-win-AutoSetup-*-x64.exe) and run it. Newest build, always: https://github.com/%s/releases/latest/download/Ferdium-Setup-x64.exe The build is unsigned, so at the SmartScreen warning click More info, then Run anyway.\n\nBuilt from https://github.com/ferdium/ferdium-app/tree/%s; only the Electron version, those npm package versions and the patches listed in the workflow changed.\n' "$NOTE" "$NPM_FIX_REV" "$REPO" "$FERDIUM" > notes.md
+          printf '%s\n\nAlso forces security updates of shipped npm packages (override list r%s in the workflow; new releases must be 7 days old) and applies these patches: tar 8 for unpacking service scripts, without preservePaths; a local-server token check that rejects requests before body parsing; a Password Lock inactivity timer fix (Ferdium issue 2576: no more random locks while Ferdium is in use; the lock still comes no later than the "Lock after inactivity" setting, and also when a window blur event is lost); a question before a service may use the camera, microphone, clipboard contents or screen; the normal link check also for the right-click menu; and the Chromium sandbox for every service page.\n\nService sandbox (since r6): the script that Ferdium loads into each service no longer has access to files or the system. Ferdium hands it the files of its own service, the right-click menu runs in the main process, and services can send the main process only the few checked messages that they need. Your own user.js files keep working, but can only require "path" and files of the same service folder. Going back to r5 needs no extra step.\n\nElectron fuses: RunAsNode, NODE_OPTIONS and the inspect arguments are off, and cookie encryption is on. ONE-WAY STEP since r5: Ferdium encrypts its cookies from now on, so going back to r4 or older means signing in to your services again. Back up your Ferdium profile before you update from r4 or older.\n\nPermission answers are kept in config/service-permissions.json in the Ferdium profile folder. To be asked again, quit Ferdium and delete that file.\n\nFerdium'"'"'s lint and tests passed on the unpatched source; the patched local server passed a real AdonisJS test (no request without the token reaches the body parser), the patched timer passed a simulated-clock test against the original code, the permission question and the link check passed their tests, tar 8 unpacked every service archive in a real Electron window and contained hostile archives, and the finished program has the right fuses, starts and stays open. It was also run with sandboxed test services: features work, and a service that tries to misuse Ferdium is refused. Every packaged service script loads in the sandbox.\n\nStill open (not fixable without a newer AdonisJS): bodyparser 2.3.0, lucid 6.3.0, knex 0.21.21 and path-to-regexp 2.4.0 advisories, now reachable only with the local token; decode-uri-component CVE-2026-118664 (build tooling, no CommonJS fix); minimatch moderate advisory (fixed only in 11.x); react-router advisories fixed only in 7.x; tar 7 advisories in the copy that only install tools use (fixed only in 8.x). The main window, which shows only the screens of Ferdium itself, still runs without the sandbox.\n\nInstall: download Ferdium-Setup-x64.exe (identical to Ferdium-win-AutoSetup-*-x64.exe) and run it. Newest build, always: https://github.com/%s/releases/latest/download/Ferdium-Setup-x64.exe The build is unsigned, so at the SmartScreen warning click More info, then Run anyway.\n\nBuilt from https://github.com/ferdium/ferdium-app/tree/%s; only the Electron version, those npm package versions and the patches listed in the workflow changed.\n' "$NOTE" "$NPM_FIX_REV" "$REPO" "$FERDIUM" > notes.md
           # Fixed-name copy so .../releases/latest/download/Ferdium-Setup-x64.exe never breaks
           # when Ferdium's version changes.
           # gh uploads to a draft first and then publishes it, so this also works with GitHub's
           # "immutable releases" setting.
           EXE="release/Ferdium-win-AutoSetup-$APPV-x64.exe"
           cp "$EXE" release/Ferdium-Setup-x64.exe
-          gh release create "$TAG" "$EXE" release/Ferdium-Setup-x64.exe release/latest.yml "$EXE.blockmap" \
+          gh release create "$TAG" "$EXE" release/Ferdium-Setup-x64.exe release/latest.yml "$EXE.blockmap" "${ZIP[@]}" \
             --repo "$REPO" \
-            --target "$BRANCH" \
+            --target "$TARGET" \
             --title "$TITLE" --notes-file notes.md $FLAGS
       - name: Open an issue for a failed TEST build
-        if: ${{ !cancelled() && matrix.kind == 'test' && (steps.files.outcome != 'success' || steps.verify.outcome != 'success' || steps.publish.outcome != 'success') }}
+        if: ${{ !cancelled() && env.IS_TEST != 'true' && matrix.kind == 'test' && (steps.files.outcome != 'success' || steps.verify.outcome != 'success' || steps.publish.outcome != 'success') }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -674,7 +743,7 @@ jobs:
           printf 'The TEST build of Ferdium %s on Electron %s failed, so no TEST release was published.\n\nElectron %s will not be TEST-built again while this issue is open. Close it to allow a retry.\n\nBuild log: %s\n' "${FERDIUM#v}" "$ELECTRON" "$MAJOR" "$RUN_URL" > issue.md
           gh issue create --repo "$REPO" --title "$TITLE" --body-file issue.md
       - name: Open an issue for a failed normal build
-        if: ${{ !cancelled() && matrix.kind == 'patch' && (steps.files.outcome != 'success' || steps.verify.outcome != 'success' || steps.publish.outcome != 'success') }}
+        if: ${{ !cancelled() && env.IS_TEST != 'true' && matrix.kind == 'patch' && (steps.files.outcome != 'success' || steps.verify.outcome != 'success' || steps.publish.outcome != 'success') }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
