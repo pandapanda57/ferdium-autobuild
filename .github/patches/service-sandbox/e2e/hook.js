@@ -92,6 +92,8 @@ Menu.prototype.popup = function popup() {
 };
 // A simulated microphone: a build machine has none, and a real one must not be used
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');
+// Another window may cover the test window; the pages must stay visible, or they drop mouse clicks
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.on('browser-window-created', (_e, window) => {
   window.setOpacity(0);
   window.setFocusable(false);
@@ -244,8 +246,17 @@ async function run() {
     shell.openExternal = async url => { window.testOpened.push(url); };
     const { actions } = window.ferdium;
     actions.settings.update({ type: 'app', data: { server: 'You are using Ferdium without a server' } });
-    setTimeout(() => actions.user.login({ email: 'ferdium@localhost', password: 'FERDIUM_' }), 500);`);
-  await until('the local account', () => inApp('return window.ferdium.stores.user.isLoggedIn && !window.ferdium.stores.services.allServicesRequest.isExecuting'), 40_000);
+    window.testLogin = () => actions.user.login({ email: 'ferdium@localhost', password: 'FERDIUM_' });`);
+  let nextLogin = Date.now() + 500;
+  await until('the local account', async () => {
+    if (await inApp('return window.ferdium.stores.user.isLoggedIn && !window.ferdium.stores.services.allServicesRequest.isExecuting')) return true;
+    // The local server may still be starting: try again every 4 seconds
+    if (Date.now() > nextLogin) {
+      nextLogin = Date.now() + 4000;
+      await inApp('if (!window.ferdium.stores.user.isLoggedIn) window.testLogin();');
+    }
+    return false;
+  }, 40_000);
   await sleep(500);
   for (const [recipeId, name] of [['sandbox-test', 'one'], ['franz-custom-website', 'two']]) {
     await inApp(`await window.ferdium.stores.services._createService({ recipeId: '${recipeId}', serviceData: { name: '${name}', customUrl: '${origin}/${name}', isDarkModeEnabled: true }, redirect: false });`);
@@ -307,6 +318,7 @@ async function run() {
 
   // ---- right-click menu
   await inApp(`window.ferdium.actions.service.setActive({ serviceId: '${serviceId}' });`);
+  await until('a visible page', () => inPage(one, "return document.visibilityState === 'visible'"));
   let menu = await rightClick(one, 20, 70);
   check('menu on a link', menu.items.filter(i => i.type !== 'separator').map(i => i.label), ['Copy Link', 'Open Link', 'Go Back', 'Go Forward', 'Copy Page URL', 'Open in Browser', 'Open in Ferdium', 'Go to Home Page']);
   item(menu, 'Copy Link').click();
@@ -322,7 +334,9 @@ async function run() {
   item(menu, 'Copy Image').click();
   check('menu on an image', [Boolean(item(menu, 'Copy Image Address')), seen.copyImage], [true, 1]);
   menu = await rightClick(one, 20, 200);
-  check('menu in a text field', ['Cut', 'Copy', 'Paste', 'Paste and match style'].map(label => Boolean(item(menu, label))), [true, true, true, true]);
+  check('menu in a text field', ['Cut', 'Copy', 'Paste'].map(label => Boolean(item(menu, label))), [true, true, true]);
+  // Ferdium offers this only while the clipboard holds something; on a build machine it is empty
+  check('menu: paste and match style', Boolean(item(menu, 'Paste and match style')), item(menu, 'Paste').enabled);
   await inPage(one, "const t = document.querySelector('#text'); t.focus(); t.select();");
   menu = await rightClick(one, 20, 190);
   check('menu on selected text', [menu.items.some(i => i.label.startsWith('Search with')), Boolean(item(menu, 'Translate to ...')?.submenu?.items.length > 10)], [true, true]);
