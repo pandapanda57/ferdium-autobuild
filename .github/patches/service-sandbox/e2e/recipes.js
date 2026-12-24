@@ -21,7 +21,11 @@ const PAGES = 8;
 const started = Date.now();
 
 const finish = (code, text) => {
-  console.log(`${text} (${((Date.now() - started) / 1000).toFixed(0)} s)`);
+  const line = `${text} (${((Date.now() - started) / 1000).toFixed(0)} s)`;
+  console.log(line);
+  if (code !== 0 && process.env.GITHUB_ACTIONS) {
+    console.log(`::error title=Service scripts::${line.replaceAll('%', '%25').replaceAll('\r', '').replaceAll('\n', '%0A')}`);
+  }
   app.exit(code);
 };
 const SLOW = process.env.CI ? 2 : 1;
@@ -124,5 +128,6 @@ app.whenReady().then(async () => {
   const silent = Object.entries(results).filter(([, r]) => !r.alive).map(([id]) => id);
   for (const [id, r] of bad) console.log(`FAIL ${id}: ${r.ready ? r.messages.join(' | ').slice(0, 300) : 'page did not start'}`);
   console.log(`no answer to the first poll (script error on an empty page): ${silent.length}${silent.length > 0 ? `, for example ${silent.slice(0, 5).join(', ')}` : ''}`);
-  return finish(bad.length > 0 ? 1 : 0, `recipes: ${ids.length} loaded, ${bad.length} failed`);
+  const examples = bad.slice(0, 10).map(([id, r]) => `\n${id}: ${r.ready ? r.messages.join(' | ').slice(0, 200) : 'page did not start'}`).join('');
+  return finish(bad.length > 0 ? 1 : 0, `recipes: ${ids.length} loaded, ${bad.length} failed${examples}`);
 }).catch(error => finish(1, `recipes: ${error.stack}`));

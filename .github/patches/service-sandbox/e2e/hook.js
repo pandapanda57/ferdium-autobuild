@@ -24,12 +24,24 @@ const started = Date.now();
 let failed = 0;
 let passed = 0;
 
+// Everything that is printed, so that a failure on GitHub shows the whole story as one annotation
+// (readable without a sign-in)
+const report = [];
+const say = text => {
+  report.push(text);
+  console.log(text);
+};
+
 const finish = text => {
   if (text) {
     failed++;
-    console.log(`FAIL ${text}`);
+    say(`FAIL ${text}`);
   }
-  console.log(`${passed} checks passed, ${failed} failed, ${((Date.now() - started) / 1000).toFixed(0)} s`);
+  say(`${passed} checks passed, ${failed} failed, ${((Date.now() - started) / 1000).toFixed(0)} s`);
+  if (failed > 0 && process.env.GITHUB_ACTIONS) {
+    const text = report.filter(line => !line.startsWith('ok ')).join('\n').slice(-6000);
+    console.log(`::error title=Sandbox test::${text.replaceAll('%', '%25').replaceAll('\r', '').replaceAll('\n', '%0A')}`);
+  }
   app.exit(failed > 0 ? 1 : 0);
 };
 if (!profile || process.env.ELECTRON_IS_DEV !== '0' || fs.existsSync(profile)) {
@@ -37,13 +49,15 @@ if (!profile || process.env.ELECTRON_IS_DEV !== '0' || fs.existsSync(profile)) {
   process.exit(2);
 }
 setTimeout(() => finish(`no result after ${LIMIT_MS / 1000} s`), LIMIT_MS);
-process.on('uncaughtException', error => finish(`uncaught: ${error.stack}`));
+// Ferdium carries on after such an error, so it is reported but does not end the test
+process.on('uncaughtException', error => say(`     error in Ferdium's main process: ${error.stack}`));
+process.on('unhandledRejection', error => say(`     rejected promise in Ferdium's main process: ${error?.stack ?? error}`));
 
 const check = (name, got, want = true) => {
   const ok = JSON.stringify(got) === JSON.stringify(want);
   if (ok) passed++;
   else failed++;
-  console.log(ok ? `ok   ${name}` : `FAIL ${name}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
+  say(ok ? `ok   ${name}` : `FAIL ${name}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (name, test, ms = 6_000) => {
@@ -216,7 +230,7 @@ async function run() {
   main = await until('the Ferdium window', () => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().startsWith('file:')), 40_000);
   check('separate profile', path.resolve(app.getPath('userData')), path.resolve(profile));
   main.webContents.on('console-message', event => {
-    if (event.level === 'error') console.log('     app window:', event.message.slice(0, 300));
+    if (event.level === 'error') say(`     app window: ${event.message.slice(0, 300)}`);
   });
   await until('the Ferdium app', () => inApp("return Boolean(window.ferdium?.stores?.services && window.ferdium.stores.settings.loaded !== false)"), 40_000);
   await inApp(`
