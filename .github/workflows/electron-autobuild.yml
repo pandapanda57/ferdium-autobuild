@@ -19,6 +19,13 @@ name: Electron auto-build
 # tar 7 import, recipe unpacking without preservePaths, a local-server token check that runs
 # before body parsing and routing, and (r4) a Password Lock inactivity timer fix
 # (.github/patches/inactivity-lock: no random locks while in use, never later than the setting).
+# (r5) four more Electron fuses in the safe position, a question before a service may use the
+# camera, microphone, clipboard contents or screen (.github/patches/service-permissions), the link
+# check also for the right-click menu (.github/patches/link-check), tar 8 for Ferdium's own code.
+# The finished program is checked: Electron version, fuses, and that it starts and stays open.
+# Jobs and rights (r5): "build" runs third-party code (npm packages) and has no token that can
+# write. "publish" has that token, runs no third-party code, and only publishes the files that
+# "build" handed over.
 #   - Normal build fails -> issue; that exact build is not retried while the issue is open.
 #   - Bump NPM_FIX_REV after changing the override list, to rebuild with the new list.
 # Third-party actions are pinned to commit SHAs; the repository only allows these actions
@@ -39,9 +46,8 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: write
-  issues: write
+# No rights by default; each job asks for what it needs.
+permissions: {}
 
 concurrency:
   group: electron-autobuild
@@ -49,14 +55,17 @@ concurrency:
 
 env:
   # Build revision: bump to rebuild the current Electron patch (r3 = in-app updates from this repo,
-  # r4 = Password Lock inactivity timer fix)
-  NPM_FIX_REV: '4'
+  # r4 = Password Lock inactivity timer fix, r5 = fuses, permission questions, link check, tar 8)
+  NPM_FIX_REV: '5'
   # Electron major for normal builds (user switched to 45 on 2026-11-02 after trialling Chrome 156)
   ELECTRON_LINE: '45'
 
 jobs:
   check:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write # keep-alive commit
+      issues: write
     outputs:
       targets: ${{ steps.plan.outputs.targets }}
     env:
@@ -198,13 +207,15 @@ jobs:
     needs: check
     if: needs.check.outputs.targets != '[]'
     runs-on: windows-2022
+    # This job runs code from npm packages: it must never get a token that can write.
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.check.outputs.targets) }}
     name: 'Ferdium ${{ matrix.ferdium }} + Electron ${{ matrix.electron }} (${{ matrix.kind }})'
     env:
-      GH_TOKEN: ${{ github.token }}
       CHECK_ONLY: ${{ github.event.inputs.check_only || 'false' }}
     steps:
       - name: Set env vars
@@ -219,6 +230,7 @@ jobs:
           repository: ferdium/ferdium-app
           ref: ${{ matrix.ferdium }}
           submodules: recursive
+          persist-credentials: false
       - name: Use Node.js specified in the '.nvmrc' file
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -252,7 +264,24 @@ jobs:
           sed -i 's/arch: \[x64, ia32, arm64\]/arch: [x64]/' electron-builder.yml
           grep -n "arch: \[x64\]" electron-builder.yml
         shell: bash
-      # Patch/minor security updates for shipped npm packages (OSV audit, 2026-11-02).
+      # Electron fuses: switches inside Ferdium.exe. Official Ferdium already turns on the app file
+      # check and "load only from the app file". These four stop other programs from using Ferdium.exe
+      # as a script runner or attaching a debugger, and encrypt the cookie file. Cookie encryption is
+      # one-way: an older build cannot read the cookies afterwards.
+      - name: Set Electron fuses
+        run: |
+          set -euo pipefail
+          F=electron-builder.yml
+          [ "$(grep -c '^electronFuses:$' $F)" = 1 ] || { echo "electronFuses block not found exactly once"; exit 1; }
+          for k in runAsNode enableCookieEncryption enableNodeOptionsEnvironmentVariable enableNodeCliInspectArguments; do
+            if grep -q "^  $k:" $F; then echo "$k is already set upstream: review this step"; exit 1; fi
+          done
+          sed -i 's/^electronFuses:$/electronFuses:\n  runAsNode: false\n  enableCookieEncryption: true\n  enableNodeOptionsEnvironmentVariable: false\n  enableNodeCliInspectArguments: false/' $F
+          sed -n '/^electronFuses:/,/^$/p' $F
+        shell: bash
+      # Patch/minor security updates for shipped npm packages (OSV audits, 2026-11-02 and 2026-12-24).
+      # tar: only Ferdium's own code moves to tar 8. tar 8 has no Node.js streams, and node-pre-gyp
+      # (installs sqlite3) and node-gyp need them, so those install tools get the newest tar 7.
       # pnpm matches "name@major" selectors by range overlap, so a dependent declaring "*" or ">=3"
       # is also captured; "Confirm no vulnerable version is left" fails on any unexpected major.
       # New releases must be 7 days old (supply-chain buffer), except Electron and node-abi.
@@ -262,6 +291,8 @@ jobs:
           grep -q '^minimumReleaseAge' pnpm-workspace.yaml || \
             printf '\nminimumReleaseAge: 10080\nminimumReleaseAgeExclude:\n  - electron\n  - node-abi\n' >> pnpm-workspace.yaml
           grep -q '^overrides:' pnpm-workspace.yaml || printf '\noverrides:\n' >> pnpm-workspace.yaml
+          [ "$(npm pkg get dependencies.tar)" = '"6.2.1"' ] || { echo "Ferdium changed its tar version: review this step"; exit 1; }
+          npm pkg set "dependencies.tar=^8.1.9"
           while read -r key ver; do
             [ -z "$key" ] && continue
             sed -i "/^overrides:/a\\  '$key': '^$ver'" pnpm-workspace.yaml
@@ -289,7 +320,16 @@ jobs:
           moment@2 2.31.0
           qs@6 6.16.1
           serve-static@1 1.16.0
-          tar@6 7.5.22
+          tar@6 7.5.24
+          tar@7 7.5.24
+          cross-spawn@7 7.1.2
+          semver@5 5.7.3
+          semver@6 6.3.2
+          semver@7 7.8.6
+          http-cache-semantics@4 4.3.0
+          react-router@6 6.30.6
+          react-router-dom@6 6.30.6
+          ip@2 2.0.1
           minimatch@3 3.1.5
           minimatch@9 9.0.9
           decode-uri-component@0.2 0.2.2
@@ -318,17 +358,20 @@ jobs:
                      validator@13.12.0 @babel/runtime@7.23.5 @babel/runtime@7.23.9 @babel/runtime@7.24.4 \
                      @octokit/request@8.1.6 @octokit/request-error@5.0.1 @sentry/browser@7.74.0 moment@2.30.1 \
                      qs@6.11.0 serve-static@1.15.0 tar@6.2.1 minimatch@3.1.2 minimatch@9.0.3 minimatch@9.0.4 \
-                     decode-uri-component@0.2.0 tmp@0.0.33 tmp@0.2.1; do
+                     decode-uri-component@0.2.0 tmp@0.0.33 tmp@0.2.1 tar@7.5.22 cross-spawn@7.0.3 cross-spawn@7.0.6 \
+                     semver@5.5.1 semver@5.7.2 semver@6.3.1 semver@7.6.3 semver@7.7.4 http-cache-semantics@4.1.1 \
+                     react-router@6.24.1 react-router-dom@6.24.1 ip@2.0.0; do
             if grep -qE "^  '?${old//./\\.}'?:" pnpm-lock.yaml; then echo "STILL PRESENT: $old"; bad=1; fi
           done
-          # Overrides may only move a package within the majors it already had (tar may go 6 -> 7)
+          # Overrides may only move a package within the majors it already had (tar may also be 8)
           git show HEAD:pnpm-lock.yaml > "$RUNNER_TEMP/lock.orig.yaml"
           majors() { grep -oE "^  '?${1//./\\.}@[0-9]+" "$2" | sed -E 's/.*@//' | sort -u | tr '\n' ' '; }
           for p in proxy-addr brace-expansion immutable cross-spawn jws picomatch yaml darkreader js-yaml multiparty \
                    @remix-run/router builder-util-runtime lodash lodash-es validator @babel/runtime @octokit/request \
-                   @octokit/request-error @sentry/browser moment qs serve-static tar minimatch decode-uri-component tmp; do
+                   @octokit/request-error @sentry/browser moment qs serve-static tar minimatch decode-uri-component tmp \
+                   semver http-cache-semantics react-router react-router-dom ip; do
             allowed=" $(majors "$p" "$RUNNER_TEMP/lock.orig.yaml") "
-            [ "$p" = tar ] && allowed="$allowed 7 "
+            [ "$p" = tar ] && allowed="$allowed 7 8 "
             for m in $(majors "$p" pnpm-lock.yaml); do
               case "$allowed" in *" $m "*) ;; *) echo "UNEXPECTED MAJOR: $p@$m (allowed:$allowed)"; bad=1 ;; esac
             done
@@ -336,9 +379,12 @@ jobs:
           for p in proxy-addr brace-expansion immutable cross-spawn jws picomatch yaml darkreader js-yaml multiparty \
                    @remix-run/router builder-util-runtime lodash lodash-es validator @babel/runtime @octokit/request \
                    @octokit/request-error @sentry/browser moment qs serve-static tar minimatch \
-                   decode-uri-component tmp; do
+                   decode-uri-component tmp semver http-cache-semantics react-router react-router-dom ip; do
             echo "$p: $(grep -oE "^  '?${p//./\\.}@[0-9][^':(]*" pnpm-lock.yaml | sed -E "s/^  '?//" | sort -u | tr '\n' ' ')"
           done
+          T=$(node -p "JSON.parse(fs.readFileSync('node_modules/tar/package.json', 'utf8')).version")
+          echo "tar in Ferdium's own code: $T"
+          case "$T" in 8.*) ;; *) echo "expected tar 8 for Ferdium's own code"; bad=1 ;; esac
           exit $bad
         shell: bash
       - name: Package recipes
@@ -361,6 +407,7 @@ jobs:
           ref: ${{ github.sha }}
           path: .fork-patches
           sparse-checkout: .github/patches
+          persist-credentials: false
       # Applied after lint/tests so Ferdium's ESLint rules only judge Ferdium's own code.
       - name: Patch clipboard for Electron 44+ (compat builds only)
         if: matrix.compat
@@ -375,13 +422,13 @@ jobs:
             echo "No clipboard patch needed"
           fi
         shell: bash
-      # Applied after lint/tests, like the clipboard patch. Needed on every build because the
-      # overrides force tar 7, which has no default export.
+      # Applied after lint/tests, like the clipboard patch. Needed on every build because
+      # tar 7 and 8 have no default export.
       - name: Apply Ferdium hardening patches
         run: |
           set -euo pipefail
           PATCHES=.fork-patches/.github/patches
-          # 1) tar 7: namespace import instead of the (missing) default export
+          # 1) tar 7+: namespace import instead of the (missing) default export
           F=src/api/server/ServerApi.ts
           sed -i "s/^import tar from 'tar';/import * as tar from 'tar';/" "$F"
           if grep -q "^import tar from 'tar'" "$F"; then echo "tar default import still present"; exit 1; fi
@@ -422,6 +469,22 @@ jobs:
           node "$PATCHES/inactivity-lock/apply.js" "$SS"
           node "$PATCHES/inactivity-lock/test.js" "$SS" .ci-SettingsStore.orig.ts
           rm -f .ci-SettingsStore.orig.ts
+          # 5) Ask before a service may use the camera, microphone, clipboard contents or screen.
+          #    The test runs the real patched code with stand-ins for Electron's dialog and files.
+          cp src/index.ts .ci-index.orig.ts
+          node "$PATCHES/service-permissions/apply.js" .
+          node --no-warnings "$PATCHES/service-permissions/test.js" . .ci-index.orig.ts
+          # 6) The right-click menu opens only links that a normal click may open, and email links.
+          CM=src/webview/contextMenuBuilder.ts
+          cp $CM .ci-contextMenu.orig.ts
+          node "$PATCHES/link-check/apply.js" $CM
+          node --no-warnings "$PATCHES/link-check/test.js" . .ci-contextMenu.orig.ts
+          rm -f .ci-index.orig.ts .ci-contextMenu.orig.ts
+          # 7) tar 8 in a real Electron window: unpacks every service script archive, and hostile
+          #    archives cannot write outside their folder.
+          pnpm exec electron "$PATCHES/tar-test/main.js" "$GITHUB_WORKSPACE"
+          # Kept outside the checkout for the checks on the finished program
+          cp -r "$PATCHES/build-checks" "$RUNNER_TEMP/build-checks"
           rm -rf $T .fork-patches
         shell: bash
       - name: Type-check against Electron ${{ matrix.electron }} (compat builds only, informational)
@@ -489,52 +552,133 @@ jobs:
           $ays = Get-Content 'out\win-unpacked\resources\app-update.yml' -Raw
           "app-update.yml:`n$ays"
           if ($ays -notmatch '(?m)^owner: ${{ github.repository_owner }}\s*$') { throw 'app-update.yml does not point to this repository' }
-      - name: Publish release
+      - name: Check the fuses of the finished program
         if: env.CHECK_ONLY != 'true'
+        run: node "$RUNNER_TEMP/build-checks/fuses.js" out/win-unpacked/Ferdium.exe
+        shell: bash
+      - name: Check that the finished program starts and stays open
+        if: env.CHECK_ONLY != 'true'
+        timeout-minutes: 5
+        run: '& "$env:RUNNER_TEMP\build-checks\startup.ps1" -Exe (Resolve-Path "out\win-unpacked\Ferdium.exe").Path'
+        shell: pwsh
+      - name: Hand the files over to the publish job
+        if: env.CHECK_ONLY != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.tag }}
+          path: |
+            out/Ferdium-win-AutoSetup-${{ matrix.appversion }}-x64.exe
+            out/Ferdium-win-AutoSetup-${{ matrix.appversion }}-x64.exe.blockmap
+            out/latest.yml
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    needs: [check, build]
+    # Also runs when a build failed: it then opens the issue for that build.
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.targets != '[]' && github.event.inputs.check_only != 'true' }}
+    runs-on: ubuntu-24.04
+    # This job can write, so it runs no third-party code: only GitHub's download action, gh and
+    # standard Linux tools. It treats the files from the build job as data and never runs them.
+    permissions:
+      contents: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.targets) }}
+    name: 'Publish ${{ matrix.tag }}'
+    env:
+      REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+      FERDIUM: ${{ matrix.ferdium }}
+      ELECTRON: ${{ matrix.electron }}
+      KIND: ${{ matrix.kind }}
+      COMPAT: ${{ matrix.compat }}
+      TAG: ${{ matrix.tag }}
+      APPV: ${{ matrix.appversion }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Get the files from the build job
+        id: files
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.tag }}
+          path: release
+          digest-mismatch: error
+      - name: Check the files
+        id: verify
+        if: steps.files.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
-          FERDIUM="${{ matrix.ferdium }}"; ELECTRON="${{ matrix.electron }}"
-          if [ "${{ matrix.kind }}" = "test" ]; then
+          EXE="Ferdium-win-AutoSetup-$APPV-x64.exe"
+          FOUND=$(cd release && find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          WANTED=$(printf '%s\n' "$EXE" "$EXE.blockmap" latest.yml | LC_ALL=C sort)
+          [ "$FOUND" = "$WANTED" ] || { echo "Unexpected files:"; echo "$FOUND"; exit 1; }
+          # latest.yml is what Ferdium's updater trusts: right version, right file, right SHA-512
+          grep -qx "version: $APPV" release/latest.yml || { echo "latest.yml has the wrong version"; exit 1; }
+          grep -qx "path: $EXE" release/latest.yml || { echo "latest.yml names another file"; exit 1; }
+          SHA=$(openssl dgst -sha512 -binary "release/$EXE" | base64 -w0)
+          SUMS=$(grep -E '^ *sha512: ' release/latest.yml | sed -E 's/^ *sha512: //' | sort -u)
+          [ "$SUMS" = "$SHA" ] || { echo "latest.yml has the wrong SHA-512"; exit 1; }
+          URLS=$(grep -E '^ *(- )?url: ' release/latest.yml | sed -E 's/^ *(- )?url: //' | sort -u)
+          [ "$URLS" = "$EXE" ] || { echo "latest.yml points to: $URLS"; exit 1; }
+          echo "3 files, app version $APPV, SHA-512 matches latest.yml"
+      - name: Publish release
+        id: publish
+        if: steps.verify.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$KIND" = "test" ]; then
             TITLE="TEST - Ferdium ${FERDIUM#v} + Electron $ELECTRON"
             FLAGS="--prerelease"
             NOTE="TEST build: Electron $ELECTRON is a newer major version than official Ferdium ${FERDIUM#v} was built for. Some services may break. Try it before relying on it. Back up your Ferdium profile first: Chromium upgrades it, and an older build may not read it afterwards. On Electron 44+ the clipboard handler is patched for the new clipboard API."
           else
             TITLE="Ferdium ${FERDIUM#v} + Electron $ELECTRON + npm fixes r$NPM_FIX_REV"
             FLAGS="--latest"
-            if [ "${{ matrix.compat }}" = "true" ]; then
+            if [ "$COMPAT" = "true" ]; then
               NOTE="Official Ferdium ${FERDIUM#v} source on Electron $ELECTRON, the newest patch of this repository's Electron line (a newer major than official Ferdium ships, with the Electron 44+ clipboard patch). Do not install a build on an older Electron major over this profile."
             else
               NOTE="Official Ferdium ${FERDIUM#v} source with Electron updated to $ELECTRON (security and bug-fix patch of the same major version)."
             fi
           fi
-          APPV="${{ matrix.appversion }}"; BUILD_N=$(( ${APPV##*.} % 1000 ))
+          BUILD_N=$(( ${APPV##*.} % 1000 ))
           TITLE="$TITLE (app $APPV)"
           NOTE="$NOTE App version $APPV = official Ferdium ${FERDIUM#v}, build $BUILD_N here; Ferdium's in-app updater (Settings > Enable updates) installs builds from this repository."
-          printf '%s\n\nAlso forces security updates of shipped npm packages (override list r%s in the workflow, including tar 7; new releases must be 7 days old) and applies four patches: tar 7 import, recipe unpacking without preservePaths, a local-server token check that rejects requests before body parsing, and a Password Lock inactivity timer fix (Ferdium issue 2576: no more random locks while Ferdium is in use; the lock still comes no later than the "Lock after inactivity" setting, and also when a window blur event is lost). Ferdium'"'"'s lint and tests passed on the unpatched source; the patched local server passed a real AdonisJS test (no request without the token reaches the body parser), and the patched timer passed a simulated-clock test against the original code.\n\nStill open (not fixable without a newer AdonisJS): bodyparser 2.3.0, lucid 6.3.0, knex 0.21.21 and path-to-regexp 2.4.0 advisories, now reachable only with the local token; decode-uri-component CVE-2026-118664 (build tooling, no CommonJS fix); minimatch moderate advisory (fixed only in 11.x).\n\nInstall: download Ferdium-Setup-x64.exe (identical to Ferdium-win-AutoSetup-*-x64.exe) and run it. Newest build, always: https://github.com/%s/releases/latest/download/Ferdium-Setup-x64.exe The build is unsigned, so at the SmartScreen warning click More info, then Run anyway.\n\nBuilt from https://github.com/ferdium/ferdium-app/tree/%s; only the Electron version, those npm package versions and the patches listed in the workflow changed.\n' "$NOTE" "$NPM_FIX_REV" "${{ github.repository }}" "$FERDIUM" > notes.md
+          printf '%s\n\nAlso forces security updates of shipped npm packages (override list r%s in the workflow; new releases must be 7 days old) and applies these patches: tar 8 for unpacking service scripts, without preservePaths; a local-server token check that rejects requests before body parsing; a Password Lock inactivity timer fix (Ferdium issue 2576: no more random locks while Ferdium is in use; the lock still comes no later than the "Lock after inactivity" setting, and also when a window blur event is lost); a question before a service may use the camera, microphone, clipboard contents or screen; and the normal link check also for the right-click menu.\n\nElectron fuses: RunAsNode, NODE_OPTIONS and the inspect arguments are off, and cookie encryption is on. ONE-WAY STEP since r5: Ferdium encrypts its cookies from now on, so going back to r4 or older means signing in to your services again. Back up your Ferdium profile before you update from r4 or older.\n\nPermission answers are kept in config/service-permissions.json in the Ferdium profile folder. To be asked again, quit Ferdium and delete that file.\n\nFerdium'"'"'s lint and tests passed on the unpatched source; the patched local server passed a real AdonisJS test (no request without the token reaches the body parser), the patched timer passed a simulated-clock test against the original code, the permission question and the link check passed their tests, tar 8 unpacked every service archive in a real Electron window and contained hostile archives, and the finished program has the right fuses, starts and stays open.\n\nStill open (not fixable without a newer AdonisJS): bodyparser 2.3.0, lucid 6.3.0, knex 0.21.21 and path-to-regexp 2.4.0 advisories, now reachable only with the local token; decode-uri-component CVE-2026-118664 (build tooling, no CommonJS fix); minimatch moderate advisory (fixed only in 11.x); react-router advisories fixed only in 7.x; tar 7 advisories in the copy that only install tools use (fixed only in 8.x). Service pages still run without the Chromium sandbox, as in official Ferdium.\n\nInstall: download Ferdium-Setup-x64.exe (identical to Ferdium-win-AutoSetup-*-x64.exe) and run it. Newest build, always: https://github.com/%s/releases/latest/download/Ferdium-Setup-x64.exe The build is unsigned, so at the SmartScreen warning click More info, then Run anyway.\n\nBuilt from https://github.com/ferdium/ferdium-app/tree/%s; only the Electron version, those npm package versions and the patches listed in the workflow changed.\n' "$NOTE" "$NPM_FIX_REV" "$REPO" "$FERDIUM" > notes.md
           # Fixed-name copy so .../releases/latest/download/Ferdium-Setup-x64.exe never breaks
           # when Ferdium's version changes.
-          cp out/Ferdium-win-AutoSetup-*-x64.exe out/Ferdium-Setup-x64.exe
-          gh release create "${{ matrix.tag }}" out/Ferdium-win-AutoSetup-*-x64.exe out/Ferdium-Setup-x64.exe \
-            out/latest.yml out/Ferdium-win-AutoSetup-*-x64.exe.blockmap \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.event.repository.default_branch }}" \
+          # gh uploads to a draft first and then publishes it, so this also works with GitHub's
+          # "immutable releases" setting.
+          EXE="release/Ferdium-win-AutoSetup-$APPV-x64.exe"
+          cp "$EXE" release/Ferdium-Setup-x64.exe
+          gh release create "$TAG" "$EXE" release/Ferdium-Setup-x64.exe release/latest.yml "$EXE.blockmap" \
+            --repo "$REPO" \
+            --target "$BRANCH" \
             --title "$TITLE" --notes-file notes.md $FLAGS
       - name: Open an issue for a failed TEST build
-        if: failure() && matrix.kind == 'test' && env.CHECK_ONLY != 'true'
+        if: ${{ !cancelled() && matrix.kind == 'test' && (steps.files.outcome != 'success' || steps.verify.outcome != 'success' || steps.publish.outcome != 'success') }}
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          FERDIUM="${{ matrix.ferdium }}"; ELECTRON="${{ matrix.electron }}"; MAJOR="${ELECTRON%%.*}"
+          MAJOR="${ELECTRON%%.*}"
           TITLE="TEST build failed: Ferdium ${FERDIUM#v} + Electron $ELECTRON"
-          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           printf 'The TEST build of Ferdium %s on Electron %s failed, so no TEST release was published.\n\nElectron %s will not be TEST-built again while this issue is open. Close it to allow a retry.\n\nBuild log: %s\n' "${FERDIUM#v}" "$ELECTRON" "$MAJOR" "$RUN_URL" > issue.md
-          gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file issue.md
+          gh issue create --repo "$REPO" --title "$TITLE" --body-file issue.md
       - name: Open an issue for a failed normal build
-        if: failure() && matrix.kind == 'patch' && env.CHECK_ONLY != 'true'
+        if: ${{ !cancelled() && matrix.kind == 'patch' && (steps.files.outcome != 'success' || steps.verify.outcome != 'success' || steps.publish.outcome != 'success') }}
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          printf 'The normal build %s failed, so no release was published. A likely cause is one of the forced npm security updates.\n\nThis exact build will not be retried while this issue is open. Close it to allow a retry.\n\nBuild log: %s\n' "${{ matrix.tag }}" "$RUN_URL" > issue.md
-          gh issue create --repo "${{ github.repository }}" --title "Build failed: ${{ matrix.tag }}" --body-file issue.md
+          printf 'The normal build %s failed, so no release was published. A likely cause is one of the forced npm security updates.\n\nThis exact build will not be retried while this issue is open. Close it to allow a retry.\n\nBuild log: %s\n' "$TAG" "$RUN_URL" > issue.md
+          gh issue create --repo "$REPO" --title "Build failed: $TAG" --body-file issue.md
