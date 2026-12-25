@@ -76,7 +76,7 @@ const until = async (name, test, ms = 6_000) => {
 };
 
 // ---- recorders ------------------------------------------------------------------------------
-const seen = { clipboard: [], notifications: [], opened: [], questions: [], menus: [], copyImage: 0, answers: [] };
+const seen = { clipboard: [], notifications: [], opened: [], questions: [], menus: [], copyImage: 0, answers: [], requests: [], policy: [] };
 clipboard.writeText = async text => void seen.clipboard.push(text);
 Notification.prototype.show = function show() {
   seen.notifications.push([this.title, this.body]);
@@ -99,6 +99,10 @@ app.on('browser-window-created', (_e, window) => {
   window.setFocusable(false);
   window.setSkipTaskbar(true);
   window.show = () => window.showInactive();
+  // Chromium reports every script that the page's own rules refuse
+  window.webContents.on('console-message', event => {
+    if (/content security policy|unsafe-eval/i.test(event.message)) seen.policy.push(event.message.slice(0, 200));
+  });
 });
 
 // ---- test profile ---------------------------------------------------------------------------
@@ -192,6 +196,7 @@ const page = title => `<!doctype html><html><head><meta charset="utf-8"><title>$
 <img id="image" style="position:absolute;left:0;top:100px;width:100px;height:60px" src="/x.png">
 <textarea id="text" style="position:absolute;left:0;top:180px;width:200px;height:60px">helllo</textarea></body></html>`;
 const server = http.createServer((request, response) => {
+  seen.requests.push(request.url);
   if (request.url === '/x.png') {
     response.writeHead(200, { 'content-type': 'image/png' });
     response.end(PNG);
@@ -391,12 +396,59 @@ async function run() {
   const prefs = forced.getLastWebPreferences();
   check('sandbox is forced, unknown preload is removed', [isSandboxed(forced), prefs.sandbox, prefs.nodeIntegration, prefs.contextIsolation, prefs.preload ?? null], [true, true, false, true, null]);
 
+  // ---- Ferdium's own window: it has full access to files, so it may only show and run its own code
+  const home = main.webContents.getURL();
+  for (const screen of ['recipes', 'recipes/all', 'services', 'user', 'team', 'app', 'support', 'invite']) {
+    await inApp(`window.ferdium.stores.router.push('/settings/${screen}');`);
+    await sleep(250);
+  }
+  await inApp("window.ferdium.stores.router.push('/');");
+  check('own window: every screen works with the script rule', seen.policy, []);
+  const leaks = await inApp(`
+    window.leaks = [];
+    const add = (tag, values) => document.body.append(Object.assign(document.createElement(tag), values));
+    add('div', { innerHTML: '<img src="data:," onerror="window.leaks.push(1)"><a id="testlink" href="${origin}/away-link">x</a>' });
+    add('script', { textContent: 'window.leaks.push(2)' });
+    add('script', { src: '${origin}/own.js' });
+    add('script', { src: 'data:text/javascript,window.leaks.push(3)' });
+    add('iframe', { src: '${origin}/own-frame' });
+    try { (0, eval)('window.leaks.push(4)'); } catch {}
+    try { new Function('window.leaks.push(5)')(); } catch {}
+    try { new Worker('data:text/javascript,1').onmessage = () => {}; window.leaks.push(6); } catch {}
+    await new Promise(resolve => setTimeout(resolve, 700));
+    return window.leaks;`);
+  check('own window: injected scripts do not run', leaks.filter(n => n !== 6), []);
+  check('own window: refused scripts are reported', seen.policy.length >= 6, true);
+  await inApp("window.stillHere = 'yes'; document.querySelector('#testlink').click();");
+  await sleep(300);
+  await inApp(`location.href = '${origin}/away-code';`);
+  await sleep(300);
+  await inApp("location.href = 'file:///C:/Windows/win.ini';");
+  await sleep(300);
+  await inApp(`document.body.append(Object.assign(document.createElement('form'), { id: 'testform', action: '${origin}/away-form' })); document.querySelector('#testform').submit();`);
+  await sleep(700);
+  check('own window: cannot leave its page', [main.webContents.getURL().split('#')[0], await inApp('return window.stillHere')], [home.split('#')[0], 'yes']);
+  const other = new BrowserWindow({ show: false });
+  const loaded = await other.loadURL(`${origin}/away-window`).then(() => 'loaded', error => error.code);
+  check('own window: no outside page in a new one either', loaded, 'ERR_BLOCKED_BY_CLIENT');
+  other.destroy();
+  check('own window: nothing outside was even asked for', seen.requests.filter(url => /own|away/.test(url)), []);
+
+  await inApp("require('electron').ipcRenderer.send('openProcessManager');");
+  // Its window is a class of its own, which BrowserWindow.getAllWindows() does not list
+  const manager = await until('the process manager', () => webContents.getAllWebContents().find(c => c.getURL().endsWith('process-manager.html')));
+  check('process manager still opens', await until('its table', () => manager.executeJavaScript("document.querySelectorAll('tr').length > 1")), true);
+  manager.close();
+
   // ---- reload
   await inPage(one, "delete document.documentElement.dataset.runs; sessionStorage.setItem('x', '1');");
   one.reload();
   check('recipe runs again after a reload', await until('the recipe after a reload', () => inPage(one, 'return document.documentElement.dataset.runs')), '1');
   item(await rightClick(one, 20, 20), 'Go to Home Page').click();
   check('menu: go to home page', await until('the home page', () => one.getURL() === `${origin}/`), true);
+  await inApp('window.beforeReload = true;');
+  main.webContents.reload();
+  check('Ferdium itself can still be reloaded', await until('Ferdium after a reload', () => inApp('return !window.beforeReload && Boolean(window.ferdium?.stores?.services)'), 20_000), true);
 }
 
 server.listen(0, '127.0.0.1');
